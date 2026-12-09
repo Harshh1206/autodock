@@ -1,0 +1,71 @@
+name: sample-project
+services:
+  sample-project:
+    image: sample-project-sample-project:latest
+    build:
+      context: ../sample-project
+      dockerfile: Dockerfile.autodock.sample-project
+    restart: unless-stopped
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    environment:
+      PYTHONUNBUFFERED: '1'
+      PORT: '8000'
+      DATABASE_URL: postgresql://${POSTGRES_USER:-autodock}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-autodock}
+    ports:
+    - 8000:8000/tcp
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+    - sample-project-net
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - python -c "import socket,sys; sys.exit(0 if socket.create_connection(('127.0.0.1',8000),3)
+        else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    user: app
+    security_opt:
+    - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-autodock}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-autodock}
+    expose:
+    - '5432'
+    volumes:
+    - sample-project-postgres-data:/var/lib/postgresql/data
+    networks:
+    - sample-project-net
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U ${POSTGRES_USER:-postgres}
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    security_opt:
+    - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+networks:
+  sample-project-net:
+    driver: bridge
+volumes:
+  sample-project-postgres-data:
+    driver: local

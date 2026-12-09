@@ -1,0 +1,21 @@
+{
+  "findings": [
+    {
+      "rule_id": "AD-SEC-002",
+      "title": "Port bound to all host interfaces",
+      "severity": "medium",
+      "resource": "service:sample-project",
+      "detail": "Service 'sample-project' publishes 8000:8000/tcp on every interface.",
+      "recommendation": "Bind to 127.0.0.1 for local-only access or place behind a reverse proxy."
+    },
+    {
+      "rule_id": "AD-SEC-015",
+      "title": "No Dockerfile HEALTHCHECK",
+      "severity": "informational",
+      "resource": "dockerfile:sample-project",
+      "detail": "Dockerfile.autodock.sample-project relies on Compose for health checks.",
+      "recommendation": "Ensure the Compose service defines a healthcheck."
+    }
+  ],
+  "count": 2
+}

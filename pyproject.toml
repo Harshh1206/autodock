@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autodock"
+version = "1.0.0"
+description = "Autonomous container infrastructure engineering for AI agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "AutoDOCK Contributors" }]
+keywords = ["docker", "devops", "ai-agents", "containers", "automation"]
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+autodock = "autodock.cli:main"
+
+[tool.setuptools]
+packages = [
+    "autodock",
+    "autodock.scanner",
+    "autodock.architecture",
+    "autodock.generator",
+    "autodock.deployment",
+    "autodock.testing",
+    "autodock.security",
+    "autodock.monitoring",
+    "autodock.reporting",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "integration: tests that require a real Docker daemon",
+]

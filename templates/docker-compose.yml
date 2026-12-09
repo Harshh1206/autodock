@@ -1,0 +1,43 @@
+# AutoDOCK composes are generated programmatically from an architecture plan.
+# This file is a minimal reference/template, not the generated output.
+#
+# name: myproject
+# services:
+#   app:
+#     build:
+#       context: .
+#       dockerfile: Dockerfile.autodock.app
+#     image: myproject-app:latest
+#     restart: unless-stopped
+#     ports:
+#       - "8000:8000"
+#     depends_on:
+#       postgres:
+#         condition: service_healthy
+#     networks:
+#       - myproject-net
+#     healthcheck:
+#       test: ["CMD-SHELL", "python -c \"import socket; socket.create_connection(('127.0.0.1',8000),3)\""]
+#       interval: 30s
+#       timeout: 5s
+#       retries: 5
+#       start_period: 30s
+#   postgres:
+#     image: postgres:16-alpine
+#     restart: unless-stopped
+#     expose:
+#       - "5432"
+#     environment:
+#       POSTGRES_USER: "${POSTGRES_USER:-autodock}"
+#       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change-me}"
+#       POSTGRES_DB: "${POSTGRES_DB:-autodock}"
+#     volumes:
+#       - myproject-postgres-data:/var/lib/postgresql/data
+#     networks:
+#       - myproject-net
+# networks:
+#   myproject-net:
+#     driver: bridge
+# volumes:
+#   myproject-postgres-data:
+#     driver: local

@@ -1,0 +1,193 @@
+{
+  "project_name": "sample-project",
+  "services": [
+    {
+      "name": "sample-project",
+      "kind": "app",
+      "responsibility": "Runs the FastAPI application in ./ and serves traffic on container port 8000.",
+      "image": "python:3.12-slim",
+      "language": "Python",
+      "framework": "FastAPI",
+      "build_context": ".",
+      "dockerfile": "Dockerfile",
+      "ports": [
+        {
+          "container_port": 8000,
+          "host_port": 8000,
+          "protocol": "tcp"
+        }
+      ],
+      "volumes": [],
+      "environment": {
+        "PYTHONUNBUFFERED": "1",
+        "PORT": "8000",
+        "DATABASE_URL": "postgresql://${POSTGRES_USER:-autodock}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-autodock}"
+      },
+      "healthcheck": {
+        "test": [
+          "CMD-SHELL",
+          "python -c \"import socket,sys; sys.exit(0 if socket.create_connection(('127.0.0.1',8000),3) else 1)\""
+        ],
+        "interval": "30s",
+        "timeout": "5s",
+        "retries": 5,
+        "start_period": "30s",
+        "enabled": true
+      },
+      "depends_on": [
+        "postgres"
+      ],
+      "command": "uvicorn main:app --host 0.0.0.0 --port 8000",
+      "restart": "unless-stopped",
+      "user": "app",
+      "networks": [
+        "sample-project-net"
+      ],
+      "resource_limits": {
+        "cpus": "1.0",
+        "memory": "512M"
+      },
+      "rationale": "A dedicated Python runtime container isolates the application and its dependencies. It is the only service that may publish an HTTP port.",
+      "security_notes": [
+        "Application runs as a non-root user.",
+        "Only the application port is published to the host."
+      ],
+      "internal": false
+    },
+    {
+      "name": "postgres",
+      "kind": "database",
+      "responsibility": "Provides the postgresql database used by the application.",
+      "image": "postgres:16-alpine",
+      "language": null,
+      "framework": null,
+      "build_context": null,
+      "dockerfile": null,
+      "ports": [
+        {
+          "container_port": 5432,
+          "host_port": null,
+          "protocol": "tcp"
+        }
+      ],
+      "volumes": [
+        "sample-project-postgres-data:/var/lib/postgresql/data"
+      ],
+      "environment": {
+        "POSTGRES_USER": "${POSTGRES_USER:-autodock}",
+        "POSTGRES_PASSWORD": "${POSTGRES_PASSWORD:-change-me}",
+        "POSTGRES_DB": "${POSTGRES_DB:-autodock}"
+      },
+      "healthcheck": {
+        "test": [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-postgres}"
+        ],
+        "interval": "30s",
+        "timeout": "5s",
+        "retries": 5,
+        "start_period": "20s",
+        "enabled": true
+      },
+      "depends_on": [],
+      "command": null,
+      "restart": "unless-stopped",
+      "user": null,
+      "networks": [
+        "sample-project-net"
+      ],
+      "resource_limits": {
+        "cpus": "1.0",
+        "memory": "1G"
+      },
+      "rationale": "Detected a database client in the application dependencies, so a dedicated postgresql service is planned. Its port stays on the internal network and is not published to the host.",
+      "security_notes": [
+        "Database port is not published to the host.",
+        "Data is stored in a named volume.",
+        "Credentials are supplied via environment variables, never hardcoded."
+      ],
+      "internal": true
+    }
+  ],
+  "networks": {
+    "sample-project-net": {
+      "driver": "bridge"
+    }
+  },
+  "volumes": {
+    "sample-project-postgres-data": {
+      "driver": "local"
+    }
+  },
+  "risks": [
+    "Service 'sample-project' publishes port 8000 on the host.",
+    "Data-store requirements are inferred from client libraries and must be confirmed.",
+    "No pre-existing Dockerfile was found; a generated Dockerfile and a new image build are required.",
+    "Generated credentials are placeholders in .env.example and must be replaced before production use."
+  ],
+  "notes": [
+    "Data-store dependencies were detected from client libraries; confirm whether they are required at runtime.",
+    "Services communicate over a private bridge network; only application ports are published."
+  ],
+  "source_inventory": {
+    "root": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/sample-project",
+    "project_name": "sample-project",
+    "languages": {
+      "Python": 1
+    },
+    "package_managers": [
+      "pip"
+    ],
+    "frameworks": [
+      "FastAPI"
+    ],
+    "manifests": [
+      "requirements.txt"
+    ],
+    "entry_points": [
+      "main.py"
+    ],
+    "dependencies": {
+      "requirements.txt": [
+        "fastapi==0.115.0",
+        "uvicorn==0.30.6",
+        "psycopg2-binary==2.9.9"
+      ]
+    },
+    "databases": [
+      "postgresql"
+    ],
+    "caches": [],
+    "brokers": [],
+    "services": [
+      {
+        "name": "sample-project",
+        "kind": "app",
+        "language": "Python",
+        "framework": "FastAPI",
+        "path": ".",
+        "entry_point": "main.py",
+        "port": 8000,
+        "dependencies": [
+          "fastapi==0.115.0",
+          "uvicorn==0.30.6",
+          "psycopg2-binary==2.9.9"
+        ],
+        "confidence": "high",
+        "evidence": [
+          "manifest in .",
+          "framework dependency: FastAPI"
+        ]
+      }
+    ],
+    "dockerfiles": [],
+    "compose_files": [],
+    "env_files": [],
+    "has_existing_infrastructure": false,
+    "files_scanned": 4,
+    "uncertainties": [
+      "Data-store dependencies were detected from client libraries; confirm whether they are required at runtime."
+    ],
+    "warnings": []
+  }
+}

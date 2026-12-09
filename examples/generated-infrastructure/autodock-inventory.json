@@ -1,0 +1,61 @@
+{
+  "root": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/sample-project",
+  "project_name": "sample-project",
+  "languages": {
+    "Python": 1
+  },
+  "package_managers": [
+    "pip"
+  ],
+  "frameworks": [
+    "FastAPI"
+  ],
+  "manifests": [
+    "requirements.txt"
+  ],
+  "entry_points": [
+    "main.py"
+  ],
+  "dependencies": {
+    "requirements.txt": [
+      "fastapi==0.115.0",
+      "uvicorn==0.30.6",
+      "psycopg2-binary==2.9.9"
+    ]
+  },
+  "databases": [
+    "postgresql"
+  ],
+  "caches": [],
+  "brokers": [],
+  "services": [
+    {
+      "name": "sample-project",
+      "kind": "app",
+      "language": "Python",
+      "framework": "FastAPI",
+      "path": ".",
+      "entry_point": "main.py",
+      "port": 8000,
+      "dependencies": [
+        "fastapi==0.115.0",
+        "uvicorn==0.30.6",
+        "psycopg2-binary==2.9.9"
+      ],
+      "confidence": "high",
+      "evidence": [
+        "manifest in .",
+        "framework dependency: FastAPI"
+      ]
+    }
+  ],
+  "dockerfiles": [],
+  "compose_files": [],
+  "env_files": [],
+  "has_existing_infrastructure": false,
+  "files_scanned": 4,
+  "uncertainties": [
+    "Data-store dependencies were detected from client libraries; confirm whether they are required at runtime."
+  ],
+  "warnings": []
+}

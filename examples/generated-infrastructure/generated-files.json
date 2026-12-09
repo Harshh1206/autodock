@@ -1,0 +1,27 @@
+{
+  "project": "sample-project",
+  "files": [
+    {
+      "path": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/sample-project/Dockerfile.autodock.sample-project",
+      "kind": "dockerfile"
+    },
+    {
+      "path": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/sample-project/.dockerignore",
+      "kind": "dockerignore"
+    },
+    {
+      "path": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/generated-infrastructure/docker-compose.yml",
+      "kind": "compose"
+    },
+    {
+      "path": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/generated-infrastructure/.env.example",
+      "kind": "env"
+    },
+    {
+      "path": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/generated-infrastructure/autodock-healthcheck.sh",
+      "kind": "script"
+    }
+  ],
+  "warnings": [],
+  "compose_file": "/mnt/c/Users/Lenovo/Desktop/AutoDock/examples/generated-infrastructure/docker-compose.yml"
+}
