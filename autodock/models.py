@@ -60,6 +60,7 @@ class PortMapping:
     container_port: int
     host_port: Optional[int] = None
     protocol: str = "tcp"
+    host_ip: str = "127.0.0.1"
 
     @property
     def published(self) -> bool:
@@ -68,7 +69,8 @@ class PortMapping:
     def compose_value(self) -> str:
         if self.host_port is None:
             return f"{self.container_port}/{self.protocol}"
-        return f"{self.host_port}:{self.container_port}/{self.protocol}"
+        host = f"{self.host_ip}:" if self.host_ip else ""
+        return f"{host}{self.host_port}:{self.container_port}/{self.protocol}"
 
 
 @dataclass
@@ -102,6 +104,9 @@ class DetectedService:
     dependencies: List[str] = field(default_factory=list)
     confidence: str = "medium"
     evidence: List[str] = field(default_factory=list)
+    scripts: Dict[str, str] = field(default_factory=dict)
+    env_keys: List[str] = field(default_factory=list)
+    build_output: Optional[str] = None
 
 
 @dataclass

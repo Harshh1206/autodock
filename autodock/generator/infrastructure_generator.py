@@ -13,6 +13,7 @@ Design notes:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import stat
@@ -107,7 +108,7 @@ class InfrastructureGenerator:
             else:
                 intended.append((ignore_target, "dockerignore", ignore_content))
 
-        compose_content = dump_yaml(self._build_compose(plan, project_root))
+        compose_content = dump_yaml(self._build_compose(plan, project_root, output_dir))
         compose_path = output_dir / "docker-compose.yml"
         intended.append((compose_path, "compose", compose_content))
 
@@ -174,7 +175,8 @@ class InfrastructureGenerator:
     @staticmethod
     def _dockerfile_cmd(svc: ServicePlan) -> str:
         if not svc.command:
-            return ""
+            # Explicit placeholder; validation should fail this.
+            return 'CMD ["sh", "-c", "echo AutoDOCK: no start command detected; set command explicitly && exit 1"]'
         if (svc.language or "").lower() == "java":
             return 'CMD ["sh", "-c", ' + json.dumps(svc.command) + "]"
         try:
@@ -184,7 +186,7 @@ class InfrastructureGenerator:
         return "CMD " + json.dumps(argv)
 
     # ------------------------------------------------------------------ compose
-    def _build_compose(self, plan: ArchitecturePlan, project_root: Path) -> Dict[str, Any]:
+    def _build_compose(self, plan: ArchitecturePlan, project_root: Path, output_dir: Path) -> Dict[str, Any]:
         has_health = {s.name: bool(s.healthcheck) for s in plan.services}
         services: Dict[str, Any] = {}
 
@@ -192,9 +194,16 @@ class InfrastructureGenerator:
             entry: Dict[str, Any] = {"image": svc.image}
             if svc.kind == ServiceKind.APP:
                 context = (project_root / (svc.build_context or ".")).resolve()
+                # Use a portable, repo-relative context so the compose file works on
+                # Linux/Windows/CI and is not tied to the generating machine's path.
+                try:
+                    context_value = os.path.relpath(context, output_dir).replace(os.sep, "/")
+                except Exception:
+                    # Fall back to a path relative to project root if relpath fails (e.g. different drives).
+                    context_value = os.path.relpath(context, project_root).replace(os.sep, "/")
                 entry["image"] = f"{plan.project_name}-{svc.name}:latest"
                 entry["build"] = {
-                    "context": str(context),
+                    "context": context_value,
                     "dockerfile": svc.dockerfile or "Dockerfile",
                 }
             if svc.restart:
@@ -203,7 +212,18 @@ class InfrastructureGenerator:
                 entry["command"] = svc.command
             if svc.environment:
                 entry["environment"] = dict(svc.environment)
-            published = [p.compose_value() for p in svc.ports if p.published]
+            published = []
+            for p in svc.ports:
+                if not p.published:
+                    continue
+                val = p.compose_value()
+                # Default to localhost binding for safety unless an explicit host IP is present.
+                if ":" in val and not val.startswith("127.0.0.1:") and not val.startswith("0.0.0.0:") and not val.startswith("[::1]:"):
+                    # value is host:container[/proto] with numeric host; bind localhost by default
+                    host_part = val.split(":",1)[0]
+                    if host_part.isdigit():
+                        val = f"127.0.0.1:{val}"
+                published.append(val)
             internal = [str(p.container_port) for p in svc.ports if not p.published]
             if published:
                 entry["ports"] = published
@@ -255,6 +275,14 @@ class InfrastructureGenerator:
                 sources.extend(str(t) for t in svc.healthcheck.test)
             for vol in svc.volumes:
                 sources.append(vol)
+        # also include required keys detected from .env.example (names only, never values)
+        try:
+            inv = plan.source_inventory or {}
+            for s in inv.get("services", []) or []:
+                for key in s.get("env_keys", []) or []:
+                    defaults.setdefault(str(key), "")
+        except Exception:
+            pass
         for text in sources:
             for match in ENV_VAR_RE.finditer(text):
                 name, default = match.group(1), match.group(2)

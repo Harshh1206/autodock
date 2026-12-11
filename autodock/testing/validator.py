@@ -7,6 +7,7 @@ successes.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -92,6 +93,10 @@ class Validator:
         if dockerfiles is not None:
             for svc, path in sorted(dockerfiles.items()):
                 results.append(self._validate_dockerfile(svc, Path(path)))
+        # Semantic coherence checks (command/port/healthcheck/env/db/build context)
+        if plan is not None:
+            results.extend(self._validate_plan_coherence(plan, compose, dockerfiles or {}))
+            results.extend(self._validate_env_and_data_risks(plan, compose_file, dockerfiles or {}))
         return results
 
     def _validate_env(self, compose_file: Path, compose: dict) -> CheckResult:
@@ -145,15 +150,65 @@ class Validator:
             problems.append("no USER instruction (runs as root)")
         elif any(u.strip().lower() in {"root", "0"} for u in users):
             problems.append("runs as root")
-        if not any(ln.upper() == "HEALTHCHECK" or ln.upper().startswith("HEALTHCHECK ") for ln in lines):
-            # Health is defined in compose; note it as informational in detail only.
-            pass
+        # Node ownership risk: copies as root then USER app without chown.
+        if "USER " in text.upper() and "COPY --FROM=" in text.upper() and "--chown=" not in text.lower():
+            # Python template uses chown -R; node template should too.
+            if "chown" not in text.lower():
+                problems.append("copies files as root but no chown before non-root USER (permission risk)")
         return CheckResult(
             f"dockerfile:{service}",
             "infrastructure",
             CheckStatus.FAILED if problems else CheckStatus.PASSED,
             "; ".join(problems) if problems else "FROM/EXPOSE/non-root USER present",
         )
+
+    def _validate_plan_coherence(self, plan: ArchitecturePlan, compose: dict, dockerfiles: Dict[str, str]) -> List[CheckResult]:
+        results: List[CheckResult] = []
+        services = compose.get("services") if isinstance(compose, dict) else {}
+        for svc in plan.services:
+            if svc.kind != ServiceKind.APP:
+                continue
+            cmd = (svc.command or "").strip()
+            build_context = (self._project_root_hint(dockerfiles.get(svc.name)) if dockerfiles.get(svc.name) else None)
+            # command/script existence
+            if not cmd:
+                results.append(CheckResult(f"command:{svc.name}", "infrastructure", CheckStatus.FAILED,
+                    "No start command was generated; set an explicit command."))
+            else:
+                issue = self._command_issue(svc, cmd, dockerfiles.get(svc.name))
+                if issue:
+                    results.append(CheckResult(f"command:{svc.name}", "infrastructure", CheckStatus.FAILED, issue))
+                else:
+                    results.append(CheckResult(f"command:{svc.name}", "infrastructure", CheckStatus.PASSED, f"Command: {cmd}"))
+
+            # port coherence
+            compose_svc = services.get(svc.name, {}) if isinstance(services, dict) else {}
+            compose_cmd = compose_svc.get("command")
+            ports = svc.ports or []
+            if ports:
+                declared = ports[0].container_port
+                dockerfile_path = dockerfiles.get(svc.name)
+                df_text = read_text_safe(Path(dockerfile_path)) if dockerfile_path else None
+                expose_match = re.search(r"(?im)^EXPOSE\s+(\d+)", df_text or "")
+                exposed = int(expose_match.group(1)) if expose_match else None
+                if exposed and exposed != declared:
+                    results.append(CheckResult(f"port_coherence:{svc.name}", "infrastructure", CheckStatus.FAILED,
+                        f"Dockerfile EXPOSE {exposed} != planned container port {declared}"))
+                else:
+                    results.append(CheckResult(f"port_coherence:{svc.name}", "infrastructure", CheckStatus.PASSED,
+                        f"Container port {declared} is coherent"))
+
+                # healthcheck port
+                hc = svc.healthcheck.test if svc.healthcheck else []
+                hc_text = " ".join(hc)
+                m = re.search(r"localhost:(\d+)", hc_text)
+                if m and int(m.group(1)) != declared:
+                    results.append(CheckResult(f"healthcheck_port:{svc.name}", "infrastructure", CheckStatus.FAILED,
+                        f"Healthcheck targets port {m.group(1)} but service port is {declared}"))
+                elif m:
+                    results.append(CheckResult(f"healthcheck_port:{svc.name}", "infrastructure", CheckStatus.PASSED,
+                        f"Healthcheck targets port {declared}"))
+        return results
 
     # ------------------------------------------------------------------ runtime
     def validate_runtime(
@@ -248,6 +303,97 @@ class Validator:
         return results
 
     # -------------------------------------------------------------- application
+
+    def _validate_env_and_data_risks(self, plan: ArchitecturePlan, compose_file: Path, dockerfiles: Dict[str, str]) -> List[CheckResult]:
+        results: List[CheckResult] = []
+        # Required env keys from .env.example files (names only).
+        for svc in plan.services:
+            if svc.kind != ServiceKind.APP:
+                continue
+            ctx = self._project_root_hint(dockerfiles.get(svc.name))
+            if not ctx:
+                continue
+            env_example = None
+            for name in (".env.example", ".env.sample", ".env.template", ".env.dist"):
+                p = ctx / name
+                if p.exists():
+                    env_example = p
+                    break
+            if env_example:
+                keys = []
+                for line in (read_text_safe(env_example) or "").splitlines():
+                    line=line.strip()
+                    if not line or line.startswith('#') or '=' not in line: continue
+                    k=line.split('=',1)[0].strip()
+                    if re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', k): keys.append(k)
+                missing = [k for k in keys if k not in (svc.environment or {})]
+                if missing:
+                    results.append(CheckResult(f"env:{svc.name}", "infrastructure", CheckStatus.FAILED,
+                        f"Required env vars not configured in compose: {', '.join(missing[:8])}" + ("..." if len(missing)>8 else "")))
+                else:
+                    results.append(CheckResult(f"env:{svc.name}", "infrastructure", CheckStatus.PASSED, "Required env vars are documented/configured"))
+            # Build context/dockerfile existence
+            if dockerfiles.get(svc.name):
+                df = Path(dockerfiles[svc.name])
+                if not df.exists():
+                    results.append(CheckResult(f"build_context:{svc.name}", "infrastructure", CheckStatus.FAILED, f"Dockerfile missing: {df}"))
+                else:
+                    results.append(CheckResult(f"build_context:{svc.name}", "infrastructure", CheckStatus.PASSED, "Build context/Dockerfile exist"))
+            # DB file baked into image risk
+            ignore = ctx / ".dockerignore"
+            if ignore.exists():
+                ign = read_text_safe(ignore) or ""
+                has_db_ignore = any(pat in ign for pat in ("*.db", "*.sqlite", "*.sqlite3"))
+            else:
+                has_db_ignore = False
+            db_files = [p.name for p in ctx.glob('*.db')] + [p.name for p in ctx.glob('*.sqlite*')]
+            if db_files and not has_db_ignore:
+                results.append(CheckResult(f"db_artifacts:{svc.name}", "infrastructure", CheckStatus.FAILED,
+                    f"Database files present but not excluded by .dockerignore: {', '.join(db_files[:5])}"))
+            elif db_files:
+                results.append(CheckResult(f"db_artifacts:{svc.name}", "infrastructure", CheckStatus.PASSED,
+                    "Database files are excluded from build context"))
+        return results
+
+    @staticmethod
+    def _project_root_hint(dockerfile_path: Optional[str]) -> Optional[Path]:
+        if not dockerfile_path:
+            return None
+        p = Path(dockerfile_path)
+        return p.parent if p.exists() else None
+
+    @staticmethod
+    def _command_issue(svc, cmd: str, dockerfile_path: Optional[str]) -> Optional[str]:
+        # Detect obviously broken Node commands.
+        if cmd == "npm start" or cmd.startswith("npm run start"):
+            ctx = Validator._project_root_hint(dockerfile_path)
+            if ctx:
+                pkg = ctx / "package.json"
+                pkg_text = read_text_safe(pkg)
+                if pkg_text:
+                    try:
+                        data = json.loads(pkg_text)
+                        scripts = data.get("scripts") or {}
+                        if "start" not in scripts:
+                            return "Command uses 'npm start' but package.json has no start script."
+                    except Exception:
+                        pass
+            # if no package.json found, be conservative only when entry is missing
+            if not svc.entry_point:
+                return "Command uses 'npm start' but no entry point/start script evidence was found."
+        if cmd.startswith("node "):
+            entry = cmd.split(None, 1)[1].strip()
+            ctx = Validator._project_root_hint(dockerfile_path)
+            if ctx and entry and not (ctx / entry).exists():
+                return f"Command references missing entry point: {entry}"
+        if cmd.startswith("python "):
+            entry = cmd.split(None, 1)[1].strip()
+            ctx = Validator._project_root_hint(dockerfile_path)
+            if ctx and entry and "/" not in entry and not (ctx / entry).exists():
+                # allow module-style? only flag obvious file case
+                if entry.endswith('.py'):
+                    return f"Command references missing Python entry point: {entry}"
+        return None
     def validate_application(self, plan: ArchitecturePlan) -> List[CheckResult]:
         results: List[CheckResult] = []
         for svc in plan.services:

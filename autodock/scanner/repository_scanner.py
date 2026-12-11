@@ -46,6 +46,8 @@ NODE_FRAMEWORKS = {
     "next": "Next.js", "react": "React", "express": "Express",
     "@nestjs/core": "NestJS", "vue": "Vue", "nuxt": "Nuxt",
     "@angular/core": "Angular", "svelte": "Svelte", "fastify": "Fastify",
+    "vite": "Vite", "@vitejs/plugin-react": "Vite",
+    "@vitejs/plugin-vue": "Vite", "@sveltejs/vite-plugin-svelte": "Vite",
 }
 JAVA_FRAMEWORKS = {"spring-boot": "Spring Boot", "spring-boot-starter-web": "Spring Boot"}
 
@@ -53,6 +55,7 @@ DB_TOKENS = {
     "postgresql": ["psycopg2", "psycopg", "asyncpg", "postgres", "postgresql", "pg"],
     "mysql": ["pymysql", "mysqlclient", "mysql-connector", "mysql2", "mysql"],
     "mongodb": ["pymongo", "motor", "mongoose", "mongodb", "mongo"],
+    "sqlite": ["sqlite3", "aiosqlite", "sqlite", "better-sqlite3"],
 }
 CACHE_TOKENS = {"redis": ["redis", "aioredis", "ioredis", "redis-py"]}
 BROKER_TOKENS = {
@@ -65,7 +68,7 @@ DEFAULT_PORTS = {
     "FastAPI": 8000, "Flask": 5000, "Django": 8000, "Spring Boot": 8080,
     "Next.js": 3000, "React": 3000, "Express": 3000, "NestJS": 3000,
     "Vue": 5173, "Nuxt": 3000, "Angular": 4200, "Svelte": 5173,
-    "Fastify": 3000,
+    "Fastify": 3000, "Vite": 5173,
 }
 
 MANIFEST_NAMES = {
@@ -209,6 +212,12 @@ class RepositoryScanner:
         inventory.databases = self._detect_datastores(all_deps, DB_TOKENS)
         inventory.caches = self._detect_datastores(all_deps, CACHE_TOKENS)
         inventory.brokers = self._detect_datastores(all_deps, BROKER_TOKENS)
+        # File/import-based datastore evidence (e.g. stdlib sqlite3, *.db files).
+        file_db_evidence = self._detect_db_evidence_from_files(root_path)
+        for db in file_db_evidence:
+            if db not in inventory.databases:
+                inventory.databases.append(db)
+        inventory.databases = dedupe(inventory.databases)
         inventory.has_existing_infrastructure = bool(
             inventory.dockerfiles or inventory.compose_files
         )
@@ -396,6 +405,157 @@ class RepositoryScanner:
                     break
         return dedupe(found)
 
+    @staticmethod
+    def _read_package_scripts(directory: Path) -> Dict[str, str]:
+        pkg = directory / "package.json"
+        text = read_text_safe(pkg)
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+        scripts = data.get("scripts")
+        if not isinstance(scripts, dict):
+            return {}
+        return {str(k): str(v) for k, v in scripts.items() if isinstance(v, str)}
+
+    @staticmethod
+    def _read_env_example_keys(directory: Path) -> List[str]:
+        keys: List[str] = []
+        for name in (".env.example", ".env.sample", ".env.template", ".env.dist"):
+            text = read_text_safe(directory / name)
+            if not text:
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key = line.split("=", 1)[0].strip()
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+                    keys.append(key)
+            if keys:
+                break
+        # also include env keys referenced by Vite config (names only)
+        for name in ("vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.cjs", "vite.config.mts"):
+            txt = read_text_safe(directory / name)
+            if not txt:
+                continue
+            for m in re.finditer(r"process\.env\.([A-Za-z_][A-Za-z0-9_]*)", txt):
+                keys.append(m.group(1))
+            for m in re.finditer(r"loadEnv\(|VITE_[A-Z0-9_]+", txt):
+                pass
+        return dedupe(keys)
+
+    def _detect_db_evidence_from_files(self, root: Path) -> List[str]:
+        found: List[str] = []
+        # Look for common sqlite artifacts and source usage.
+        for current, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in EXCLUDED_DIRS and not d.startswith('.')]
+            for filename in filenames:
+                lower = filename.lower()
+                if lower.endswith(('.db', '.sqlite', '.sqlite3')):
+                    found.append('sqlite')
+                if lower.endswith('.py'):
+                    text = read_text_safe(Path(current) / filename)
+                    if text and re.search(r"\bimport\s+sqlite3\b|\bfrom\s+sqlite3\b|sqlite:///", text):
+                        found.append('sqlite')
+                if found:
+                    # keep scanning? no, enough
+                    if 'sqlite' in found:
+                        return dedupe(found)
+        return dedupe(found)
+
+    def _detect_port(self, directory: Path, language: str, framework: Optional[str]) -> Tuple[int, Optional[str]]:
+        # Config-driven port detection (do not guess when explicit config exists).
+        if language.startswith("JavaScript"):
+            port = self._port_from_vite_config(directory)
+            if port is not None:
+                return port, f"port {port} from Vite config"
+            port = self._port_from_package_json(directory)
+            if port is not None:
+                return port, f"port {port} from package.json scripts"
+        elif language == "Python":
+            port = self._port_from_python_sources(directory, framework)
+            if port is not None:
+                return port, f"port {port} from Python source/config"
+        elif language == "Java":
+            port = self._port_from_java_config(directory)
+            if port is not None:
+                return port, f"port {port} from Java application config"
+        default = DEFAULT_PORTS.get(framework or "", 8000 if language == "Python" else 8080 if language == "Java" else 3000)
+        return default, f"port {default} from framework default ({framework or language})"
+
+    @staticmethod
+    def _port_from_vite_config(directory: Path) -> Optional[int]:
+        for name in ("vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.cjs", "vite.config.mts"):
+            path = directory / name
+            txt = read_text_safe(path)
+            if not txt:
+                continue
+            m = re.search(r"server\s*:\s*\{[^{}]*?\bport\s*:\s*(\d{2,5})", txt, re.S)
+            if not m:
+                m = re.search(r"\bport\s*:\s*(\d{2,5})", txt)
+            if m:
+                port = int(m.group(1))
+                if 1 <= port <= 65535:
+                    return port
+        return None
+
+    @staticmethod
+    def _port_from_package_json(directory: Path) -> Optional[int]:
+        pkg = directory / "package.json"
+        text = read_text_safe(pkg)
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+        for key in ("dev", "start", "serve", "preview"):
+            script = scripts.get(key)
+            if not isinstance(script, str):
+                continue
+            m = re.search(r"(?:--port|-p)\s*[= ]\s*(\d{2,5})", script)
+            if m:
+                port = int(m.group(1))
+                if 1 <= port <= 65535:
+                    return port
+        return None
+
+    @staticmethod
+    def _port_from_python_sources(directory: Path, framework: Optional[str]) -> Optional[int]:
+        # Respect explicit uvicorn/runserver port in common entry files.
+        for name in ("main.py", "app.py", "asgi.py", "wsgi.py", "run.py", "server.py", "manage.py"):
+            text = read_text_safe(directory / name)
+            if not text:
+                continue
+            m = re.search(r"port\s*=\s*(\d{2,5})", text)
+            if m:
+                port = int(m.group(1))
+                if 1 <= port <= 65535:
+                    return port
+            m = re.search(r"--port\s+(\d{2,5})", text)
+            if m:
+                port = int(m.group(1))
+                if 1 <= port <= 65535:
+                    return port
+        return None
+
+    @staticmethod
+    def _port_from_java_config(directory: Path) -> Optional[int]:
+        for rel in ("src/main/resources/application.properties", "src/main/resources/application.yml", "src/main/resources/application.yaml"):
+            text = read_text_safe(directory / rel)
+            if not text:
+                continue
+            m = re.search(r"server\.port\s*[:=]\s*(\d{2,5})", text)
+            if m:
+                port = int(m.group(1))
+                if 1 <= port <= 65535:
+                    return port
+        return None
+
     def _build_services(
         self,
         root: Path,
@@ -421,10 +581,16 @@ class RepositoryScanner:
             seen.add(name)
 
             entry = self._find_entry_point(directory, language, framework)
-            port = DEFAULT_PORTS.get(framework or "", 8000 if language == "Python" else 3000)
+            port, port_evidence = self._detect_port(directory, language, framework)
+            scripts = self._read_package_scripts(directory) if language.startswith("JavaScript") else {}
+            env_keys = self._read_env_example_keys(directory)
             evidence = [f"manifest in {str(rel_dir).replace(os.sep, '/')}"]
             if framework:
                 evidence.append(f"framework dependency: {framework}")
+            if port_evidence:
+                evidence.append(port_evidence)
+            if scripts:
+                evidence.append(f"npm scripts: {', '.join(sorted(scripts.keys()))}")
             confidence = "high" if framework and entry else ("medium" if framework or entry else "low")
             services.append(
                 DetectedService(
@@ -438,6 +604,8 @@ class RepositoryScanner:
                     dependencies=dep_set,
                     confidence=confidence,
                     evidence=evidence,
+                    scripts=scripts,
+                    env_keys=env_keys,
                 )
             )
         return services
@@ -451,12 +619,37 @@ class RepositoryScanner:
             framework = (_detect_in_deps(deps, JAVA_FRAMEWORKS) or [None])[0]
             return ("Java", framework)
         if any((directory / m).exists() for m in node_markers):
-            framework = (_detect_in_deps(deps, NODE_FRAMEWORKS) or [None])[0]
+            framework = RepositoryScanner._classify_node_framework(directory, deps)
             return ("JavaScript/TypeScript", framework)
         if any((directory / m).exists() for m in py_markers):
             framework = (_detect_in_deps(deps, PY_FRAMEWORKS) or [None])[0]
             return ("Python", framework)
         return (None, None)
+
+    @staticmethod
+    def _classify_node_framework(directory: Path, deps: List[str]) -> Optional[str]:
+        found = _detect_in_deps(deps, NODE_FRAMEWORKS)
+        # Prefer explicit bundler/runtime signals over generic UI libs.
+        priority = ["Next.js", "Nuxt", "Vite", "Angular", "NestJS", "Express", "Fastify", "Svelte", "Vue", "React"]
+        for name in priority:
+            if name in found:
+                # If Vite is present alongside React/Vue/Svelte, report Vite as framework hint
+                # but preserve the UI lib via evidence; we keep Vite when it's the actual bundler.
+                if name == "React" and "Vite" in found and RepositoryScanner._has_vite_config(directory):
+                    return "Vite+React"
+                if name == "Vue" and "Vite" in found and RepositoryScanner._has_vite_config(directory):
+                    return "Vite+Vue"
+                if name == "Svelte" and "Vite" in found and RepositoryScanner._has_vite_config(directory):
+                    return "Vite+Svelte"
+                return name
+        # Config-only Vite detection
+        if RepositoryScanner._has_vite_config(directory):
+            return "Vite"
+        return found[0] if found else None
+
+    @staticmethod
+    def _has_vite_config(directory: Path) -> bool:
+        return any((directory / n).exists() for n in ("vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.cjs", "vite.config.mts"))
 
     @staticmethod
     def _find_entry_point(directory: Path, language: str, framework: Optional[str]) -> Optional[str]:
@@ -474,7 +667,9 @@ class RepositoryScanner:
                         return main
                 except (json.JSONDecodeError, OSError):
                     pass
-            for candidate in ("src/index.js", "src/server.js", "src/main.ts", "index.js", "server.js", "app.js", "index.ts"):
+            for candidate in ("src/main.tsx", "src/main.ts", "src/main.jsx", "src/main.js",
+                              "src/index.tsx", "src/index.ts", "src/index.jsx", "src/index.js",
+                              "index.ts", "index.js", "server.ts", "server.js", "app.ts", "app.js"):
                 if (directory / candidate).exists():
                     return candidate
         elif language == "Java":

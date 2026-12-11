@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import re
+
 import yaml
 
 from autodock.architecture.planner import ArchitecturePlanner
@@ -26,7 +28,7 @@ def test_generate_python_infrastructure(python_repo: Path):
     compose = yaml.safe_load(compose_path.read_text())
     assert set(compose["services"]) >= {"postgres", "redis"}
     app_name = next(s.name for s in plan.services if s.kind.value == "app")
-    assert compose["services"][app_name]["ports"] == ["8000:8000/tcp"]
+    assert compose["services"][app_name]["ports"] == ["127.0.0.1:8000:8000/tcp"]
 
     dockerfile = Path(result.dockerfiles[app_name])
     text = dockerfile.read_text()
@@ -75,12 +77,19 @@ def test_existing_dockerignore_is_preserved(tmp_path: Path):
     assert result.warnings
 
 
-def test_build_context_is_absolute(python_repo: Path):
+def test_build_context_is_portable_relative(python_repo: Path):
     _inventory, plan = _plan(python_repo)
     result = InfrastructureGenerator().generate(plan, python_repo)
-    compose = yaml.safe_load(Path(result.compose_file).read_text())
+    compose = yaml.safe_load(Path(result.compose_file).read_text(encoding="utf-8"))
     app_name = next(s.name for s in plan.services if s.kind.value == "app")
-    assert compose["services"][app_name]["build"]["context"] == str(python_repo.resolve())
+    context = compose["services"][app_name]["build"]["context"]
+    # Must be portable (no Windows drive / machine-specific absolute path).
+    assert not re.match(r"^[A-Za-z]:[\\/]", str(context))
+    assert not str(context).startswith("\\\\")
+    # And must resolve to the actual project root from compose location.
+    compose_dir = Path(result.compose_file).parent
+    resolved = (compose_dir / context).resolve()
+    assert resolved == python_repo.resolve()
 
 
 def test_output_directory_permission_error(python_repo: Path):

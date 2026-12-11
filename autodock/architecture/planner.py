@@ -79,6 +79,7 @@ class ArchitecturePlanner:
                 if dep_name not in svc.depends_on:
                     svc.depends_on.append(dep_name)
             self._inject_data_env(svc, services)
+        self._inject_service_urls(services, inventory)
 
         for svc in services:
             default_net = f"{project}-net"
@@ -90,6 +91,23 @@ class ArchitecturePlanner:
                 volume = f"{project}-{svc.name}-data"
                 plan.volumes[volume] = {"driver": "local"}
                 svc.volumes = [f"{volume}:{self._data_path(svc.name)}"]
+
+        # Embedded SQLite: persist DB file via a bind/volume mount when detected.
+        if "sqlite" in (inventory.databases or []):
+            for svc in services:
+                if svc.kind != ServiceKind.APP:
+                    continue
+                # Conservative default: mount /app/data for sqlite-backed apps that use local files.
+                volume = f"{project}-{svc.name}-sqlite"
+                plan.volumes.setdefault(volume, {"driver": "local"})
+                mount = f"{volume}:/app/data"
+                if mount not in svc.volumes:
+                    svc.volumes.append(mount)
+                svc.environment.setdefault("SQLITE_DATA_DIR", "/app/data")
+                plan.notes.append(
+                    f"SQLite detected for {svc.name}; a named volume is mounted at /app/data for persistence. " 
+                    "Ensure the app stores its .db file under /app/data (or adjust the mount). Existing DB files are never deleted."
+                )
 
         plan.services = services
         plan.risks = self._risks(inventory, services)
@@ -171,11 +189,34 @@ class ArchitecturePlanner:
 
     @staticmethod
     def _node_command(detected) -> Optional[str]:
-        if detected.framework == "Next.js":
-            return "npm run start"
+        framework = (detected.framework or "")
+        scripts = getattr(detected, "scripts", None) or {}
+        # Vite/bundler projects: prefer explicit scripts.
+        if framework.startswith("Vite") or "vite" in {k.lower() for k in scripts}:
+            # Inside a container we must bind to 0.0.0.0 and the configured port.
+            port = detected.port or 5173
+            if "dev" in scripts:
+                return f"npm run dev -- --host 0.0.0.0 --port {port}"
+            if "preview" in scripts:
+                return f"npm run preview -- --host 0.0.0.0 --port {port}"
+            # Fall back to start only if it exists.
+            if "start" in scripts:
+                return f"npm run start -- --host 0.0.0.0 --port {port}"
+        if framework == "Next.js":
+            if "start" in scripts:
+                return "npm run start"
+            if "dev" in scripts:
+                return f"npm run dev -- --hostname 0.0.0.0 --port {detected.port or 3000}"
+        # Generic: honor actual scripts instead of guessing.
+        if "start" in scripts:
+            return "npm start"
         if detected.entry_point:
             return f"node {detected.entry_point}"
-        return "npm start"
+        if "dev" in scripts:
+            port = detected.port or 3000
+            return f"npm run dev -- --host 0.0.0.0 --port {port}"
+        # No safe runnable command found.
+        return None
 
     def _inject_data_env(self, svc: ServicePlan, services: List[ServicePlan]) -> None:
         for dep in list(svc.depends_on):
@@ -204,6 +245,42 @@ class ArchitecturePlanner:
                 )
             elif dep == "kafka":
                 svc.environment.setdefault("KAFKA_BROKERS", "kafka:9092")
+
+    def _inject_service_urls(self, services: List[ServicePlan], inventory: RepositoryInventory) -> None:
+        # Generic: when a frontend has env keys that look like backend/api base URLs,
+        # wire them to the detected backend service on the internal Docker network.
+        app_services = [s for s in services if s.kind == ServiceKind.APP]
+        if len(app_services) < 2:
+            return
+        # pick a backend candidate
+        backend = None
+        for s in app_services:
+            if (s.language or "").lower() == "python" or (s.framework or "") in {"FastAPI","Flask","Django"}:
+                backend = s
+                break
+        if backend is None:
+            backend = app_services[0]
+        backend_port = backend.ports[0].container_port if backend.ports else 8000
+        backend_url = f"http://{backend.name}:{backend_port}"
+        for svc in app_services:
+            if svc is backend:
+                continue
+            # use detected env keys from inventory
+            detected = None
+            for inv_svc in (inventory.services or []):
+                if inv_svc.name == svc.name:
+                    detected = inv_svc
+                    break
+            env_keys = list(getattr(detected, "env_keys", []) or [])
+            for key in env_keys:
+                upper = key.upper()
+                if any(token in upper for token in ("BACKEND", "API_BASE", "API_URL", "VITE_API")) and "KEY" not in upper:
+                    svc.environment.setdefault(key, backend_url)
+            # common Vite proxy target name when config uses process.env.VITE_BACKEND_TARGET
+            if (svc.framework or "").startswith("Vite"):
+                svc.environment.setdefault("VITE_BACKEND_TARGET", backend_url)
+                # also expose host for dev servers
+                svc.environment.setdefault("HOST", "0.0.0.0")
 
     # --------------------------------------------------------------- datastores
     def _datastore_service(self, label: str, project: str, kind: ServiceKind) -> Optional[ServicePlan]:

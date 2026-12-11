@@ -83,6 +83,6 @@ def test_report_redacts_secrets(tmp_path: Path):
 
 def test_report_handles_empty_context(tmp_path: Path):
     paths = ReportGenerator().generate({}, tmp_path, "empty")
-    md = Path(paths["markdown"]).read_text()
+    md = Path(paths["markdown"]).read_text(encoding="utf-8")
     assert "# AutoDOCK Report — empty" in md
     assert "No architecture was planned." in md

@@ -35,7 +35,7 @@ def has_pip(python: Path) -> bool:
     result = subprocess.run(
         [str(python), "-m", "pip", "--version"],
         capture_output=True,
-        text=True,
+        text=True, encoding='utf-8', errors='replace',
         check=False,
     )
     return result.returncode == 0

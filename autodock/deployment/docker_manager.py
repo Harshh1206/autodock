@@ -58,12 +58,21 @@ class DockerCommandError(DockerError):
         self.result = result
 
 
+def _decode_output(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    # text=True can still raise/produce mojibake on some locales; normalize.
+    return str(value)
+
+
 def _default_runner(args: List[str], timeout: float, cwd: Optional[str] = None) -> CommandResult:
     try:
         completed = subprocess.run(
             args,
             capture_output=True,
-            text=True,
+            text=False,  # decode ourselves to avoid Windows cp1252 crashes
             timeout=timeout,
             check=False,
             cwd=cwd,
@@ -73,17 +82,18 @@ def _default_runner(args: List[str], timeout: float, cwd: Optional[str] = None) 
             f"Executable not found: {args[0]!r}. Is Docker installed and on PATH?"
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout or ""
-        stderr = exc.stderr or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", "replace")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", "replace")
+        stdout = _decode_output(exc.stdout)
+        stderr = _decode_output(exc.stderr)
         result = CommandResult(list(args), -1, stdout, stderr, timed_out=True)
         raise DockerTimeoutError(
             f"Command timed out after {timeout}s: {' '.join(args)}", result
         ) from exc
-    return CommandResult(list(args), completed.returncode, completed.stdout, completed.stderr)
+    return CommandResult(
+        list(args),
+        completed.returncode,
+        _decode_output(completed.stdout),
+        _decode_output(completed.stderr),
+    )
 
 
 def _normalize(result: Any) -> CommandResult:
@@ -449,6 +459,7 @@ class DeploymentEngine:
         if not services:
             return (False, "no services reported by compose")
         problems: List[str] = []
+        pending: List[str] = []
         for entry in services:
             name = _ps_name(entry)
             state = _ps_state(entry)
@@ -456,10 +467,21 @@ class DeploymentEngine:
             if state and state not in {"running", "up"}:
                 problems.append(f"{name} state={state}")
                 continue
-            if health and health not in {"healthy", "none", "", "running"}:
-                problems.append(f"{name} health={health}")
+            # If a healthcheck exists, require healthy. "starting" means not ready yet.
+            if health in {"healthy"}:
+                continue
+            if health in {"none", ""}:
+                # No healthcheck defined; running state is the best available evidence.
+                continue
+            if health in {"starting"}:
+                pending.append(f"{name} health={health}")
+                continue
+            # unhealthy or any other unexpected status
+            problems.append(f"{name} health={health}")
         if problems:
             return (False, "; ".join(problems))
+        if pending:
+            return (False, "; ".join(pending))
         return (True, f"{len(services)} service(s) running")
 
     def _verify_endpoints(self, checks: List[Tuple[str, str]]) -> Tuple[bool, str]:

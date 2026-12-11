@@ -57,6 +57,7 @@ def _artifact_paths(out: Path) -> Dict[str, Path]:
         "security": out / "security-findings.json",
         "compose": out / "docker-compose.yml",
         "env": out / ".env.example",
+        "approvals": out / "approvals.json",
     }
 
 
@@ -216,6 +217,46 @@ def _container_health(client: DockerClient, compose: Path) -> List[Dict[str, Any
     ]
 
 
+def _load_inventory_or_scan(project: Path, out: Path) -> RepositoryInventory:
+    path = _artifact_paths(out)["inventory"]
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            # minimal reconstruction; fall back to scan on mismatch
+            inv = RepositoryInventory(root=data.get("root", str(project)), project_name=data.get("project_name", project.name))
+            for k, v in data.items():
+                if hasattr(inv, k):
+                    setattr(inv, k, v)
+            return inv
+        except Exception:
+            pass
+    return _ensure_inventory(project, out)
+
+
+def _load_approvals(out: Path) -> List[Dict[str, Any]]:
+    path = _artifact_paths(out)["approvals"]
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return list(data.get("records") or [])
+            if isinstance(data, list):
+                return data
+        except Exception:
+            return []
+    return []
+
+
+def _regenerate_report(project: Path, out: Path, inventory: RepositoryInventory, plan: ArchitecturePlan,
+                       deployment: Optional[Dict[str, Any]], checks: List[CheckResult], findings: List,
+                       approvals: List[Dict[str, Any]], failed: List[str]) -> None:
+    if not findings:
+        findings = _security_findings(project, out, plan)
+        _persist_security(out, findings)
+    context = _build_report_context(project, out, plan, inventory, deployment, checks, findings, approvals, failed)
+    ReportGenerator().generate(context, out, plan.project_name)
+
+
 def _build_report_context(
     project: Path,
     out: Path,
@@ -355,12 +396,48 @@ def cmd_generate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _load_plan(out: Path) -> Optional[ArchitecturePlan]:
+    path = _artifact_paths(out)["plan"]
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        # Rehydrate minimal plan for validation/deploy; keep raw services.
+        from .models import ServicePlan, PortMapping, HealthCheckSpec, ServiceKind
+        services = []
+        for s in data.get("services", []):
+            ports = [PortMapping(container_port=p["container_port"], host_port=p.get("host_port"), protocol=p.get("protocol","tcp")) for p in s.get("ports",[])]
+            hc = s.get("healthcheck")
+            healthcheck = HealthCheckSpec(test=hc["test"], interval=hc.get("interval","30s"), timeout=hc.get("timeout","5s"), retries=hc.get("retries",5), start_period=hc.get("start_period","20s")) if hc else None
+            services.append(ServicePlan(
+                name=s["name"], kind=ServiceKind(s.get("kind","app")), responsibility=s.get("responsibility",""),
+                image=s.get("image",""), language=s.get("language"), framework=s.get("framework"),
+                build_context=s.get("build_context"), dockerfile=s.get("dockerfile"), ports=ports,
+                volumes=s.get("volumes",[]), environment=s.get("environment",{}), healthcheck=healthcheck,
+                depends_on=s.get("depends_on",[]), command=s.get("command"), restart=s.get("restart","unless-stopped"),
+                user=s.get("user"), networks=s.get("networks",[]), resource_limits=s.get("resource_limits",{}),
+            ))
+        return ArchitecturePlan(project_name=data.get("project_name","project"), services=services,
+                                networks=data.get("networks",{}), volumes=data.get("volumes",{}),
+                                risks=data.get("risks",[]), notes=data.get("notes",[]),
+                                source_inventory=data.get("source_inventory"))
+    except Exception:
+        return None
+
+
+def _load_or_plan(project: Path, out: Path) -> Tuple[RepositoryInventory, ArchitecturePlan]:
+    plan = _load_plan(out)
+    if plan is not None:
+        return _load_inventory_or_scan(project, out), plan
+    return _ensure_plan(project, out)
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     """Validate generated infrastructure without building or deploying anything."""
     project = Path(args.project).expanduser().resolve()
     out = _out_dir(project, args.out)
     try:
-        _, plan = _ensure_plan(project, out)
+        _, plan = _load_or_plan(project, out)
     except (FileNotFoundError, NotADirectoryError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_FAILURE
@@ -377,6 +454,20 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return EXIT_FAILURE if summary.get(CheckStatus.FAILED.value, 0) else EXIT_OK
 
 
+def _load_checks(out: Path) -> List[CheckResult]:
+    path = _artifact_paths(out)["tests"]
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return [
+            CheckResult(name=r["name"], layer=r["layer"], status=CheckStatus(r["status"]), detail=r.get("detail", ""))
+            for r in raw.get("results", [])
+        ]
+    except Exception:
+        return []
+
+
 def _deploy(
     project: Path,
     out: Path,
@@ -390,19 +481,27 @@ def _deploy(
         "Containers will be built/started and published application ports will listen on the host. "
         "Existing containers from the same compose project may be recreated.",
     )
+    ensure_dir(out)
+    write_json(_artifact_paths(out)["approvals"], {"records": approval.summary()})
     client = DockerClient()
     available, reason = client.daemon_reachable()
     if not available:
         print(f"error: Docker daemon unavailable: {reason}", file=sys.stderr)
-        return EXIT_DOCKER, {"success": False, "verified": False, "error": reason, "steps": []}
+        payload = {"success": False, "verified": False, "error": reason, "steps": []}
+        write_json(_artifact_paths(out)["deployment"], payload)
+        _regenerate_report(project, out, _load_inventory_or_scan(project, out), plan, payload, _load_checks(out), _security_findings(project, out, plan), approval.summary(), [reason])
+        return EXIT_DOCKER, payload
 
     from .architecture.planner import ArchitecturePlanner
 
     engine = DeploymentEngine(client)
     result = engine.deploy(compose, endpoint_checks=ArchitecturePlanner.endpoint_checks(plan))
     payload = result.to_dict()
-    ensure_dir(out)
     write_json(_artifact_paths(out)["deployment"], payload)
+    try:
+        _regenerate_report(project, out, _load_inventory_or_scan(project, out), plan, payload, _load_checks(out), _security_findings(project, out, plan), approval.summary(), [str(payload.get("error"))] if payload.get("error") else [])
+    except Exception:
+        pass
     if result.success:
         print("Deployment succeeded and was verified.")
         return EXIT_OK, payload
@@ -417,7 +516,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     project = Path(args.project).expanduser().resolve()
     out = _out_dir(project, args.out)
     try:
-        _, plan = _ensure_plan(project, out)
+        _, plan = _load_or_plan(project, out)
     except (FileNotFoundError, NotADirectoryError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_FAILURE
@@ -437,7 +536,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     project = Path(args.project).expanduser().resolve()
     out = _out_dir(project, args.out)
     try:
-        _, plan = _ensure_plan(project, out)
+        _, plan = _load_or_plan(project, out)
     except (FileNotFoundError, NotADirectoryError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_FAILURE
@@ -552,7 +651,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
     project = Path(args.project).expanduser().resolve()
     out = _out_dir(project, args.out)
     try:
-        _, plan = _ensure_plan(project, out)
+        _, plan = _load_or_plan(project, out)
     except (FileNotFoundError, NotADirectoryError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_FAILURE
@@ -586,7 +685,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     project = Path(args.project).expanduser().resolve()
     out = _out_dir(project, args.out)
     try:
-        inventory, plan = _ensure_plan(project, out)
+        inventory, plan = _load_or_plan(project, out)
     except (FileNotFoundError, NotADirectoryError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_FAILURE
@@ -636,6 +735,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     findings: List = []
 
     try:
+        # Full run may rescan, but preserve an existing approved plan only if user asked? 
+        # Default: scan+plan to keep artifacts coherent.
         inventory, plan = _ensure_plan(project, out)
     except (FileNotFoundError, NotADirectoryError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
