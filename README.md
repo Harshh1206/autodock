@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="AutoDOCK — from repository to running Docker infrastructure" width="100%" />
+</p>
+
 # AutoDOCK v1.0
 
 **Autonomous container infrastructure engineering for AI coding agents.**
